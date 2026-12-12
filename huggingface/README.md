@@ -11,28 +11,28 @@ tags: [conversational-retrieval, conversational-search, query-encoder, onnx]
 
 **Conversational retrieval for the all-MiniLM-L6-v2 index you already have.** HintWeave encodes a conversation and its final question into one 384-dimensional query vector. Search it against your existing passage vectors: no re-indexing, no rewriting model, no GPU.
 
-| **~10 ms** | **22.7M params** | **56.7% Recall@10** | **0** |
+| **~10 ms** | **22.7M params** | **60.5% Recall@10** | **0** |
 |:---:|:---:|:---:|:---:|
 | per turn on a CPU | 91 MB, or 23 MB in int8 | on full TopiOCQA, 25.7M passages | passages to re-encode |
 
 ## Try a follow-up question
 
-What does “it” refer to in **“How do I clear it?”** The v0.2.0 INT8 encoder (V21, seed 13) gives these top matches over the same five help passages.
+What does “it” refer to in **“How do I clear it?”** The v0.3.0 INT8 encoder (V27, seed 13) gives these top matches over the same five help passages.
 
 | Earlier turn | First passage retrieved | Cosine |
 |---|---|---:|
-| None | Browser cache — clear stored website data | 0.429 |
-| “The printer has a paper jam.” | Printer paper jam — remove the trapped sheet | 0.706 |
+| None | Browser cache: clear stored website data | 0.404 |
+| “The printer has a paper jam.” | Printer paper jam: remove the trapped sheet | 0.654 |
 
 [Run this example or enter your own passages](https://huggingface.co/spaces/rohan21s/hintweave)
 
 ## How history changes the ranking
 
-[![Animated walkthrough of the question “What was its religion?” showing the labeled passage moving from rank 618 with the question alone to rank 1 with the trained encoder.](https://raw.githubusercontent.com/ron2111/hintweave/v0.2.0/docs/assets/explainer-preview.svg)](https://rohan21s-hintweave.static.hf.space/explainer.html)
+[![Animated walkthrough of the question “What was its religion?” showing the labeled passage moving from rank 618 with the question alone to rank 1 with the trained encoder.](https://raw.githubusercontent.com/ron2111/hintweave/v0.3.0/docs/assets/explainer-preview.svg)](https://rohan21s-hintweave.static.hf.space/explainer.html)
 
 [Explore three conversations and inspect token attention](https://rohan21s-hintweave.static.hf.space/explainer.html)
 
-![Full TopiOCQA leaderboard: HintWeave V21 56.7 Recall@10 and 81.2 Recall@100, ahead of RETPO, ConvDR, LLM4CS and convANCE](https://raw.githubusercontent.com/ron2111/hintweave/v0.2.0/docs/assets/leaderboard.svg)
+![Full TopiOCQA leaderboard: HintWeave V27 60.5 Recall@10 and 82.6 Recall@100, ahead of ADACQR, QRACDR, RETPO, ConvDR, LLM4CS and convANCE](https://raw.githubusercontent.com/ron2111/hintweave/v0.3.0/docs/assets/leaderboard.svg)
 
 ## Results
 
@@ -40,24 +40,24 @@ Full TopiOCQA, all 2,514 official development turns searched against 25.7M Wikip
 
 | What the query encoder reads | FP32 Recall@10 | INT8 Recall@10 | FP32 Recall@100 |
 |---|---:|---:|---:|
-| Final question alone | 8.00% | 8.11% | 15.04% |
-| Conversation and final question | **56.68%** | **56.28%** | **81.19%** |
+| Final question alone | 8.55% | 8.47% | 15.35% |
+| Conversation and final question | **60.46%** | **60.58%** | **82.62%** |
 
-- Beats ConvDR (43.5), ChatGPT rewriting with LLM4CS (43.3) and a 7B rewriter with RETPO (49.6) with no language model in the loop. Published systems search their own indexes, so this is a reference, not a like-for-like comparison.
-- On MTRAG, never used in training (777 tasks), Recall@10 .475 against .430 for a human-written rewrite of each question.
-- Against v0.1.0 (V20), three training seeds gain 1.39 Recall@10 points on average on full TopiOCQA, with MTRAG level (+0.03).
+- Beats QRACDR (57.1), ADACQR (58.4), ConvDR (43.5), ChatGPT rewriting with LLM4CS (43.3) and a 7B rewriter with RETPO (49.6) with no language model in the loop, and sits within one point of AdaQR (61.3), which runs a 7B model per turn. Published systems search their own indexes, so this is a reference, not a like-for-like comparison.
+- On MTRAG, never used in training (777 tasks), Recall@10 .472 against .430 for a human-written rewrite of each question.
+- Against v0.2.0 (V21), three training seeds gain 4.09 Recall@10 points on average on full TopiOCQA (+3.78, +4.22, +4.26). MTRAG Recall@10 is 0.58 points lower on average (-0.29, -1.10, -0.36).
 
-Recall@10 measures the share of turns where a labeled passage appears in the first ten results. With conversation history, FP32 Recall@10 was 58.05% on first turns (205), 56.10% on topic switches (672), and 53.17% on returns to an old topic (126). These are selected slices of the development set. [Versioned evaluation report](https://github.com/ron2111/hintweave/blob/v0.2.0/reports/topiocqa-full-v21.json)
+Recall@10 measures the share of turns where a labeled passage appears in the first ten results. With conversation history, FP32 Recall@10 was 62.44% on first turns (205), 61.16% on topic switches (672), and 60.32% on returns to an old topic (126). These are selected slices of the development set. [Versioned evaluation report](https://github.com/ron2111/hintweave/blob/v0.3.0/reports/topiocqa-full-v27.json)
 
 ## Usage
 
-The ONNX exports return token states. Pool the question's tokens and normalize, as the [CPU example](https://github.com/ron2111/hintweave/blob/v0.2.0/examples/query.py) does:
+The ONNX exports return token states. Pool the question's tokens and normalize, as the [CPU example](https://github.com/ron2111/hintweave/blob/v0.3.0/examples/query.py) does:
 
 ```sh
-git clone --depth 1 --branch v0.2.0 https://github.com/ron2111/hintweave.git
+git clone --depth 1 --branch v0.3.0 https://github.com/ron2111/hintweave.git
 cd hintweave
 python -m pip install huggingface_hub onnxruntime tokenizers numpy
-hf download rohan21s/hintweave tokenizer.json onnx/int8/model.onnx --revision v0.2.0 --local-dir hintweave-model
+hf download rohan21s/hintweave tokenizer.json onnx/int8/model.onnx --revision v0.3.0 --local-dir hintweave-model
 python examples/query.py hintweave-model "How do I clear it?" --history "The printer has a paper jam."
 ```
 
@@ -86,7 +86,7 @@ The command prints one unit-length vector of 384 floats. Use the Space above to 
 
 ## Training
 
-The query tower starts from MiniLM-L6 and trains against frozen passage vectors with a cross-encoder teacher over hard negatives, for four epochs, on TopiOCQA and MultiDoc2Dial. The passage side is untouched. English conversational retrieval is the evaluated use case; other languages and other passage encoders need their own evaluation.
+The query tower starts from MiniLM-L6 and trains against frozen passage vectors with a cross-encoder teacher over hard negatives, for four epochs, on TopiOCQA and MultiDoc2Dial. The released weights average two such runs, one at learning rate 2e-5 and one at 2e-4: the larger rate gains more on TopiOCQA, and the average keeps most of that gain while staying closer to the base model on unseen data. The passage side is untouched. English conversational retrieval is the evaluated use case; other languages and other passage encoders need their own evaluation.
 
 ## Sources and attribution
 
@@ -100,4 +100,4 @@ The release contains query weights and runtime assets. Source passages, labels, 
 
 ## Citing this release
 
-For reproducible comparisons, cite [HintWeave v0.2.0 (V21, seed 13)](https://github.com/ron2111/hintweave/releases/tag/v0.2.0) and specify FP32 or INT8, the passage encoder, and the collection searched.
+For reproducible comparisons, cite [HintWeave v0.3.0 (V27, seed 13)](https://github.com/ron2111/hintweave/releases/tag/v0.3.0) and specify FP32 or INT8, the passage encoder, and the collection searched.
