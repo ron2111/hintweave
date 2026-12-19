@@ -1,5 +1,9 @@
 //! Optional second stage: the cross-encoder of experiments/reranker/rerank.py re-sorts the first
-//! stage's candidates, reading the conversation and each passage together.
+//! stage's candidates, reading the conversation and each passage together. With a pre-screen
+//! (experiments/reranker/r12.py, exported with `--exit 3`) it runs as R12's cascade: the
+//! pre-screen scores every candidate and the cross-encoder only its best `KEEP` plus the first
+//! stage's first `FIRST`. The pre-screen's chat cannot see the passage in its first layers, so its
+//! export reads the chat once (`chat.onnx`) and each passage against those states (`model.onnx`).
 use super::{Result, fail, initialize_ort};
 use hintweave::contextual::{Input, SEPARATOR};
 use ort::{session::Session, value::Tensor};
@@ -14,6 +18,12 @@ use tokenizers::Tokenizer;
 /// Token budgets of `Pairs` in rerank.py: the conversation, then the whole pair.
 const QUERY_LEN: usize = 128;
 const MAX_LEN: usize = 320;
+/// Pairs per ONNX call, sorted by length so a call pads little (rerank.py padded every pair to the
+/// longest of the conversation).
+const BATCH: usize = 16;
+/// R12's cascade: the pre-screen's best 24 plus the first stage's first 8 (reports/reranker/r12-cascade.json).
+const KEEP: usize = 24;
+const FIRST: usize = 8;
 
 #[derive(Deserialize)]
 struct Request {
@@ -21,25 +31,32 @@ struct Request {
     history: Vec<String>,
     question: String,
     passages: Vec<String>,
+    /// Added to both stages' logits, one per passage; R11 uses `14 * cosine + 1.75 * bonus`.
+    #[serde(default)]
+    prior: Vec<f32>,
 }
 
 #[derive(Serialize)]
 struct Response {
-    scores: Vec<f32>,
+    /// The cross-encoder's logit plus the prior; null for a passage the cascade did not send it.
+    scores: Vec<Option<f32>>,
     order: Vec<usize>,
 }
 
 pub struct Reranker {
     tokenizer: Tokenizer,
     session: Session,
+    /// A pre-screen's `chat.onnx`; `session` then takes `[CLS] passage [SEP]` blocks.
+    chat: Option<Session>,
     cls: i64,
     sep: i64,
     pad: i64,
 }
 
 impl Reranker {
-    /// Loads `model.onnx` (`logits` out) and `tokenizer.json` from `folder`, such as an
-    /// experiments/quantize/export_reranker_onnx.py export or its quantize.py int8 graph.
+    /// Loads `model.onnx` (`logits` out), `chat.onnx` if the folder has one, and `tokenizer.json`
+    /// from `folder`, such as an experiments/quantize/export_reranker_onnx.py export or its
+    /// quantize.py int8 graph.
     pub fn load(folder: &Path, threads: usize) -> Result<Self> {
         let mut tokenizer = Tokenizer::from_file(folder.join("tokenizer.json"))?;
         // rerank.py cuts each side to its own budget, so the file's settings must not apply.
@@ -54,13 +71,22 @@ impl Reranker {
         let (cls, sep, pad) = (id("[CLS]")?, id("[SEP]")?, id("[PAD]")?);
         // Each call has its own [candidates, width] shape, and ONNX Runtime would keep a memory
         // pattern per shape.
-        let mut builder = Session::builder()?
-            .with_intra_threads(threads)
-            .map_err(|e| fail(e.to_string()))?
-            .with_memory_pattern(false)
-            .map_err(|e| fail(e.to_string()))?;
+        let open = |file: &str| -> Result<Session> {
+            Ok(Session::builder()?
+                .with_intra_threads(threads)
+                .map_err(|e| fail(e.to_string()))?
+                .with_memory_pattern(false)
+                .map_err(|e| fail(e.to_string()))?
+                .commit_from_file(folder.join(file))?)
+        };
+        let chat = folder
+            .join("chat.onnx")
+            .exists()
+            .then(|| open("chat.onnx"))
+            .transpose()?;
         Ok(Self {
-            session: builder.commit_from_file(folder.join("model.onnx"))?,
+            session: open("model.onnx")?,
+            chat,
             tokenizer,
             cls,
             sep,
@@ -76,10 +102,40 @@ impl Reranker {
         question: &str,
         passages: &[P],
     ) -> Result<Vec<f32>> {
-        let pairs = self.pairs(history, question, passages)?;
-        let Some(width) = pairs.iter().map(|(ids, _)| ids.len()).max() else {
-            return Ok(Vec::new());
+        let (query, passages) = self.tokens(history, question, passages)?;
+        let states = match self.chat.as_mut() {
+            Some(chat) => Some(chat_states(chat, &[&query[..], &[self.sep]].concat())?),
+            None => None,
         };
+        let pairs = passages
+            .iter()
+            .map(|passage| match states {
+                // model.onnx then has no token_type_ids input, so the types are never read.
+                Some(_) => (
+                    [&[self.cls][..], passage, &[self.sep]].concat(),
+                    vec![1; passage.len() + 2],
+                ),
+                None => self.pair(&query, passage),
+            })
+            .collect::<Vec<_>>();
+        let mut rows = (0..pairs.len()).collect::<Vec<_>>();
+        rows.sort_by_key(|&i| pairs[i].0.len());
+        let mut scores = vec![0.0; pairs.len()];
+        for batch in rows.chunks(BATCH) {
+            let part = batch.iter().map(|&i| &pairs[i]).collect::<Vec<_>>();
+            for (&i, score) in batch.iter().zip(self.run_batch(&part, states.as_ref())?) {
+                scores[i] = score;
+            }
+        }
+        Ok(scores)
+    }
+
+    fn run_batch(
+        &mut self,
+        pairs: &[&(Vec<i64>, Vec<i64>)],
+        states: Option<&(Vec<i64>, Vec<f32>)>,
+    ) -> Result<Vec<f32>> {
+        let width = pairs.iter().map(|(ids, _)| ids.len()).max().unwrap_or(0);
         let n = pairs.len();
         // rerank.py rounds the width up to a multiple of 64 for its GPU's buffer cache. The
         // attention mask hides padding either way, so pad only to the longest pair.
@@ -94,6 +150,13 @@ impl Reranker {
         }
         let mut feed = Vec::new();
         for outlet in self.session.inputs() {
+            if outlet.name() == "states" {
+                let states =
+                    states.ok_or_else(|| fail("model.onnx needs the chat.onnx beside it"))?;
+                let tensor = Tensor::from_array((states.0.clone(), states.1.clone()))?;
+                feed.push(("states".to_string(), tensor.upcast()));
+                continue;
+            }
             let values = match outlet.name() {
                 "input_ids" => ids.clone(),
                 "attention_mask" => mask.clone(),
@@ -114,30 +177,34 @@ impl Reranker {
         Ok(logits.to_vec())
     }
 
-    /// Token ids and token type ids of each `[CLS] conversation [SEP] passage [SEP]` pair, as
-    /// `Pairs` in rerank.py builds them.
-    fn pairs<H: AsRef<str>, P: AsRef<str>>(
+    /// The conversation's token ids and each passage's, cut as `Pairs` in rerank.py cuts them.
+    fn tokens<H: AsRef<str>, P: AsRef<str>>(
         &self,
         history: &[H],
         question: &str,
         passages: &[P],
-    ) -> Result<Vec<(Vec<i64>, Vec<i64>)>> {
+    ) -> Result<(Vec<i64>, Vec<Vec<i64>>)> {
         let input = Input::new(history, question)?;
         // conversation(): newest turn first, so the cut to QUERY_LEN drops the oldest turns.
         let turns = input.text().rsplit(SEPARATOR).collect::<Vec<_>>();
         let query = self.ids(&turns.join(" | "), QUERY_LEN)?;
-        passages
+        let passages = passages
             .iter()
             .map(|text| {
                 // passage(): TopiOCQA titles hold a literal [SEP], which must not read as the
                 // boundary between conversation and passage.
                 let text = text.as_ref().replace(SEPARATOR, " | ");
-                let passage = self.ids(&text, MAX_LEN - query.len() - 3)?;
-                let ids = [&[self.cls][..], &query, &[self.sep], &passage, &[self.sep]].concat();
-                let types = [vec![0; query.len() + 2], vec![1; passage.len() + 1]].concat();
-                Ok((ids, types))
+                self.ids(&text, MAX_LEN - query.len() - 3)
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((query, passages))
+    }
+
+    /// Token ids and token type ids of a `[CLS] conversation [SEP] passage [SEP]` pair.
+    fn pair(&self, query: &[i64], passage: &[i64]) -> (Vec<i64>, Vec<i64>) {
+        let ids = [&[self.cls][..], query, &[self.sep], passage, &[self.sep]].concat();
+        let types = [vec![0; query.len() + 2], vec![1; passage.len() + 1]].concat();
+        (ids, types)
     }
 
     /// The first `limit` token ids of `text`, without special tokens.
@@ -150,6 +217,17 @@ impl Reranker {
     }
 }
 
+/// The pre-screen chat's states for `ids` (conversation then [SEP]), read once per question.
+fn chat_states(chat: &mut Session, ids: &[i64]) -> Result<(Vec<i64>, Vec<f32>)> {
+    let input = Tensor::from_array(([1, ids.len()], ids.to_vec()))?;
+    let outputs = chat.run(ort::inputs!["input_ids" => input])?;
+    let (shape, values) = outputs
+        .get("states")
+        .ok_or_else(|| fail("chat.onnx has no states"))?
+        .try_extract_tensor::<f32>()?;
+    Ok((shape.to_vec(), values.to_vec()))
+}
+
 /// Passage indices by descending score. Ties keep the first stage's order, as the stable argsort
 /// in rerank.py does.
 pub fn order(scores: &[f32]) -> Vec<usize> {
@@ -158,13 +236,45 @@ pub fn order(scores: &[f32]) -> Vec<usize> {
     order
 }
 
+/// R12's cascade picks: the `keep` best by the pre-screen, then any of the first `first` not
+/// already in, as `dict.fromkeys([*top_keep, *range(first)])` in r12.py.
+pub fn picks(pre: &[f32], keep: usize, first: usize) -> Vec<usize> {
+    let mut picked = order(pre);
+    picked.truncate(keep);
+    for i in 0..first.min(pre.len()) {
+        if !picked.contains(&i) {
+            picked.push(i);
+        }
+    }
+    picked
+}
+
+/// The cascade's ranking: the picked passages by their final score, then the rest by the
+/// pre-screen's, as r12_eval.py ranks them.
+pub fn cascade_order(pre: &[f32], picked: &[usize], fin: &[f32]) -> Vec<usize> {
+    let mut out = order(fin)
+        .into_iter()
+        .map(|j| picked[j])
+        .collect::<Vec<_>>();
+    out.extend(order(pre).into_iter().filter(|i| !picked.contains(i)));
+    out
+}
+
+fn with_prior(mut scores: Vec<f32>, prior: &[f32]) -> Vec<f32> {
+    for (s, p) in scores.iter_mut().zip(prior) {
+        *s += p;
+    }
+    scores
+}
+
 pub fn run(args: &[String]) -> Result<()> {
-    if !(2..=3).contains(&args.len()) {
+    if !(2..=4).contains(&args.len()) {
         return Err(fail(
-            "usage: hintweave-encode rerank MODEL_DIR REQUESTS [THREADS=2]\n\
+            "usage: hintweave-encode rerank MODEL_DIR REQUESTS [THREADS=2] [PRE_DIR]\n\
              MODEL_DIR holds a cross-encoder's model.onnx (logits out) and tokenizer.json.\n\
-             REQUESTS is a JSON array of {\"history\": [oldest text, ...], \"question\": text, \"passages\": [text, ...]}.\n\
-             Writes a JSON array with one {scores, order} per request to stdout; order lists passage indices, best first.\n\
+             REQUESTS is a JSON array of {\"history\": [oldest text, ...], \"question\": text, \"passages\": [text, ...], \"prior\": [number, ...]}; prior is optional and added to each stage's logit.\n\
+             PRE_DIR, if given, holds an R12 pre-screen export: MODEL_DIR then scores only its best 24 passages plus the first 8.\n\
+             Writes a JSON array with one {scores, order} per request to stdout; order lists passage indices, best first; a score is null where MODEL_DIR did not read the passage.\n\
              Environment: ORT_DYLIB_PATH=/absolute/path/libonnxruntime.so.1.24.4",
         ));
     }
@@ -175,15 +285,49 @@ pub fn run(args: &[String]) -> Result<()> {
     let requests: Vec<Request> = serde_json::from_reader(BufReader::new(File::open(&args[1])?))?;
     initialize_ort()?;
     let mut reranker = Reranker::load(Path::new(&args[0]), threads)?;
+    let mut pre = args
+        .get(3)
+        .map(|dir| Reranker::load(Path::new(dir), threads))
+        .transpose()?;
     let mut responses = Vec::with_capacity(requests.len());
     for (index, request) in requests.iter().enumerate() {
-        let scores = reranker
-            .score(&request.history, &request.question, &request.passages)
-            .map_err(|e| fail(format!("request {index}: {e}")))?;
-        responses.push(Response {
-            order: order(&scores),
-            scores,
-        });
+        let r = request;
+        let response = (|| {
+            if !r.prior.is_empty() && r.prior.len() != r.passages.len() {
+                return Err(fail("prior must have one value per passage"));
+            }
+            let Some(pre) = pre.as_mut() else {
+                let scores = with_prior(
+                    reranker.score(&r.history, &r.question, &r.passages)?,
+                    &r.prior,
+                );
+                return Ok(Response {
+                    order: order(&scores),
+                    scores: scores.into_iter().map(Some).collect(),
+                });
+            };
+            let screen = with_prior(pre.score(&r.history, &r.question, &r.passages)?, &r.prior);
+            let picked = picks(&screen, KEEP, FIRST);
+            let text = picked
+                .iter()
+                .map(|&i| r.passages[i].as_str())
+                .collect::<Vec<_>>();
+            let prior = picked
+                .iter()
+                .map(|&i| r.prior.get(i).copied().unwrap_or(0.0))
+                .collect::<Vec<_>>();
+            let fin = with_prior(reranker.score(&r.history, &r.question, &text)?, &prior);
+            let mut scores = vec![None; r.passages.len()];
+            for (&i, &s) in picked.iter().zip(&fin) {
+                scores[i] = Some(s);
+            }
+            Ok(Response {
+                order: cascade_order(&screen, &picked, &fin),
+                scores,
+            })
+        })()
+        .map_err(|e| fail(format!("request {index}: {e}")))?;
+        responses.push(response);
     }
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, &responses)?;
@@ -198,6 +342,24 @@ mod tests {
     #[test]
     fn order_is_best_first_and_keeps_ties_in_place() {
         assert_eq!(order(&[0.5, 2.0, 0.5, -1.0, 2.0]), [1, 4, 0, 2, 3]);
+    }
+
+    #[test]
+    fn picks_take_the_best_then_the_first_stage_head_without_repeats() {
+        let pre = [0.1, 5.0, 0.2, 4.0, 3.0];
+        assert_eq!(picks(&pre, 2, 3), [1, 3, 0, 2]);
+        assert_eq!(picks(&pre, 9, 2), [1, 3, 4, 2, 0]);
+        assert_eq!(picks(&pre, 0, 9), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn cascade_ranks_picked_by_final_score_then_the_rest_by_the_pre_screen() {
+        let pre = [0.1, 5.0, 0.2, 4.0, 3.0];
+        let picked = picks(&pre, 2, 1);
+        assert_eq!(
+            cascade_order(&pre, &picked, &[1.0, 3.0, 2.0]),
+            [3, 0, 1, 4, 2]
+        );
     }
 
     #[derive(Deserialize)]
@@ -233,11 +395,11 @@ mod tests {
         let mut reranker = Reranker::load(Path::new(&folder), 1).unwrap();
         let (mut worst, mut pairs) = (0.0_f32, 0);
         for expected in &fixture.conversations {
-            let (ids, types): (Vec<_>, Vec<_>) = reranker
-                .pairs(&expected.history, &expected.question, &expected.passages)
-                .unwrap()
-                .into_iter()
-                .unzip();
+            let (query, passages) = reranker
+                .tokens(&expected.history, &expected.question, &expected.passages)
+                .unwrap();
+            let (ids, types): (Vec<_>, Vec<_>) =
+                passages.iter().map(|p| reranker.pair(&query, p)).unzip();
             assert_eq!(ids, expected.input_ids);
             assert_eq!(types, expected.token_type_ids);
             let scores = reranker

@@ -1,10 +1,10 @@
 {
   "model_id": "rohan21s/hintweave",
   "space_id": "rohan21s/hintweave",
-  "version": "v0.3.0",
-  "experiment": "V27",
+  "version": "v0.4.0",
+  "experiment": "V27 + R12",
   "seed": 13,
-  "builder_revision": "a330b0273b9bb1ec95041412a61b879d7012dcb9",
+  "builder_revision": "8c5f415b636881567431aefe52997bfa1092964f",
   "base_model": "sentence-transformers/all-MiniLM-L6-v2",
   "passage_encoder": "sentence-transformers/all-MiniLM-L6-v2",
   "passage_graph_sha256": "bbd7b466f6d58e646fdc2bd5fd67b2f5e93c0b687011bd4548c420f7bd46f0c5",
@@ -12,7 +12,12 @@
     "model.safetensors": "764895fcdd2932d6c56928f30b9410e12d00ca96b1e93b6c5f4c96a67c22da5f",
     "tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
     "onnx/fp32/model.onnx": "72d694080605c98cc7240820dd472e9cf283533599fa441aac36903b0824af70",
-    "onnx/int8/model.onnx": "d4325d72a99fd1521f89ffc0a5e2a4f75ee36ae0d75650d1f53837c76c003d0b"
+    "onnx/int8/model.onnx": "d4325d72a99fd1521f89ffc0a5e2a4f75ee36ae0d75650d1f53837c76c003d0b",
+    "reranker/model.onnx": "a292f93fb5a284cc446a3c72d689960bda75c687c99b7fd3d213d3014a5f3a9d",
+    "reranker/tokenizer.json": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    "reranker/prescreen/chat.onnx": "e6a8dcd3a7dce983fe30f7b3e93d10c367b28e94118fe15fe01201e6cd942809",
+    "reranker/prescreen/model.onnx": "93ce52c49e40a440dd097f88fea697544d9a224f488719e2f211a42e1b784874",
+    "reranker/prescreen/tokenizer.json": "e05db503850c9f3aba5d51468a76d52df69b91c9f1d36e975ee0617dcdbdc529"
   },
   "passage_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
   "demo_passage_graph_sha256": "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452"

@@ -4,14 +4,14 @@
 
 **Conversational retrieval for the vector index you already have.**
 
-HintWeave turns a whole conversation into one query vector, so follow-up questions like "how do I clear it?" find the right passage in your existing all-MiniLM-L6-v2 index. No re-indexing, no rewriting model, no GPU.
+HintWeave turns a whole conversation into one query vector, so follow-up questions like "how do I clear it?" find the right passage in your existing all-MiniLM-L6-v2 index. v0.4.0 adds a reranker cascade that reads the conversation beside each candidate. No re-indexing, no rewriting model, no LLM.
 
-| **~10 ms** | **22.7M params** | **60.5% Recall@10** | **0** |
+| **83.8% Recall@10** | **49.3% Hits@1** | **0.26 s** | **63M params** |
 |:---:|:---:|:---:|:---:|
-| per turn on a CPU | 91 MB, or 23 MB in int8 | on full TopiOCQA, 25.7M passages | passages to re-encode |
+| on full TopiOCQA, 25.7M passages; ConvSearch-R1 with a 3B LLM: 72.0 | right passage ranked first, up from 25.3% | per search on a laptop GPU; ~10 ms for the encoder alone | in all, and no LLM in the loop |
 
 [![Model on Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20model-rohan21s%2Fhintweave-yellow?style=flat-square)](https://huggingface.co/rohan21s/hintweave)
-[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0%20(V27)-green?style=flat-square)](https://github.com/ron2111/hintweave/releases/tag/v0.3.0)
+[![Release v0.4.0](https://img.shields.io/badge/release-v0.4.0%20(V27%20%2B%20R12)-green?style=flat-square)](https://github.com/ron2111/hintweave/releases/tag/v0.4.0)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-library%20%2B%20CLI-orange?style=flat-square&logo=rust)](Cargo.toml)
 
@@ -44,10 +44,28 @@ The [interactive explainer](docs/explainer.html) walks through three real conver
 ## Benchmarks
 
 <p align="center">
-  <img alt="Full TopiOCQA leaderboard as ranked bars. Recall@10 and Recall@100: ConvSearch-R1 72.0 and 86.3, CHIQ-Fusion 61.6, AdaQR 61.3 and 79.9, HintWeave V27 60.5 and 82.6, HintWeave V27 int8 60.6 and 82.5, ADACQR 58.4 and 75.0, QRACDR 57.1 and 75.8, RETPO 49.6 and 68.7, ConvDR 43.5 and 61.1, LLM4CS 43.3, convANCE 43.0 and 71.0, question only 7.8 and 14.8." src="docs/assets/leaderboard.svg" width="900">
+  <img alt="Full TopiOCQA leaderboard as ranked bars. Recall@10 and Recall@100: HintWeave v0.4.0 full system 83.8 and 91.4, ConvSearch-R1 72.0 and 86.3, CHIQ-Fusion 61.6, AdaQR 61.3 and 79.9, HintWeave V27 60.5 and 82.6, HintWeave V27 int8 60.6 and 82.5, ADACQR 58.4 and 75.0, QRACDR 57.1 and 75.8, RETPO 49.6 and 68.7, ConvDR 43.5 and 61.1, LLM4CS 43.3, convANCE 43.0 and 71.0, question only 7.8 and 14.8." src="docs/assets/leaderboard.svg" width="900">
 </p>
 
-On full TopiOCQA (all 2,514 official development turns, 25.7M Wikipedia passages), HintWeave beats QRACDR, ADACQR, ConvDR, ChatGPT rewriting (LLM4CS) and a 7B rewriter (RETPO) with no language model in the loop, and sits within one point of AdaQR, which runs a 7B model on every turn. Its Recall@100 of 82.6 is second only to ConvSearch-R1, which runs a 3B model on every turn. Published systems search their own indexes (mostly ANCE, 125M parameters), so treat this as a reference, not a like-for-like race. Published numbers come from the ConvSearch-R1 (EMNLP 2025) and DiSCo (SIGIR 2025) papers; ConvDR and QRACDR as reported by their authors.
+**The full system (v0.4.0).** On full TopiOCQA (all 2,514 official development turns, 25.7M Wikipedia passages), HintWeave puts the right passage in its top 10 on 83.8% of turns, 11.8 points above ConvSearch-R1, which runs a 3B language model on every turn, and its top 100 on 91.4% (ConvSearch-R1: 86.3). It ranks the right passage first on 49.3% of turns, almost twice the encoder alone. On MTRAG, never used in training, Hits@1 rises from 32.1% to 38.1% and Recall@10 from 47.3% to 53.2% ([report](reports/topiocqa-full-v040.json)).
+
+| Full TopiOCQA | Hits@1 | Hits@1, any human's answer | Recall@10 | Recall@100 |
+|---|---:|---:|---:|---:|
+| **v0.4.0 full system** | **49.28%** | **65.63%** | **83.81%** | **91.37%** |
+| V27 encoder alone | 25.34% | 34.17% | 60.46% | 82.62% |
+
+| Time per search, 131 candidates | |
+|---|---:|
+| Encoder alone (V27), CPU | ~10 ms |
+| **Full system, laptop GPU** (PyTorch, fp16, batch 64) | **261 ms** |
+| Full system, laptop CPU (PyTorch, 5 threads) | 437 ms |
+| Full system, laptop CPU (this repo's Rust tool, ONNX fp32, 5 threads) | 1.04 s |
+
+The PyTorch timings use the research serving code; this repository ships the Rust and ONNX path. All scores were computed in fp16 on the GPU, and the fp32 ONNX exports match PyTorch to within 1e-5.
+
+**How the full system ranks.** The encoder's top 100 are pruned to those within 0.20 cosine of the first, and same-article passages within 5 ids of the best ones and of the previous three turns' picks are added (about 130 candidates). A pre-screen, a 3-layer copy of the reranker that reads the conversation once (17.5M parameters used), keeps its best 24 plus the encoder's first 8. The reranker (MiniLM-L6 cross-encoder, 22.7M) scores those. Every stage adds a prior of `14 * cosine + 1.75 * bonus`, the bonus being 1 when the passage's article is the article of the system's first pick at one of the previous three turns.
+
+**The encoder alone.** On the same benchmark, the V27 encoder by itself beats QRACDR, ADACQR, ConvDR, ChatGPT rewriting (LLM4CS) and a 7B rewriter (RETPO) with no language model in the loop, and sits within one point of AdaQR, which runs a 7B model on every turn. Its Recall@100 of 82.6 is second only to ConvSearch-R1, which runs a 3B model on every turn. Published systems search their own indexes (mostly ANCE, 125M parameters), so treat this as a reference, not a like-for-like race. Published numbers come from the ConvSearch-R1 (EMNLP 2025) and DiSCo (SIGIR 2025) papers; ConvDR and QRACDR as reported by their authors.
 
 **The history is what does it.** Same encoder, same 25.7M passages, with and without the conversation ([report](reports/topiocqa-full-v27.json)):
 
@@ -62,7 +80,8 @@ On full TopiOCQA (all 2,514 official development turns, 25.7M Wikipedia passages
 
 | Release | Experiment | FP32 Recall@10 | INT8 Recall@10 |
 |---|---|---:|---:|
-| **v0.3.0** | V27 | **60.46%** | **60.58%** |
+| **v0.4.0** | V27 + R12 reranker cascade | **83.81%** | n/a: the reranker stays fp32 |
+| v0.3.0 | V27 | 60.46% | 60.58% |
 | v0.2.0 | V21 | 56.68% | 56.28% |
 | v0.1.0 | V20 | 55.65% | 55.49% |
 
@@ -79,8 +98,16 @@ python -m pip install -r space/requirements.txt
 To encode your own conversation, [`examples/query.py`](examples/query.py) runs the int8 encoder with ONNX Runtime and prints the normalized 384-dimensional vector. Score it by dot product against passage vectors from `sentence-transformers/all-MiniLM-L6-v2`:
 
 ```sh
-hf download rohan21s/hintweave --revision v0.3.0 --local-dir hintweave-model
+hf download rohan21s/hintweave --revision v0.4.0 --local-dir hintweave-model
 python examples/query.py hintweave-model "How do I clear it?" --history "The printer has a paper jam."
+```
+
+**Rerank with the full system.** The Rust tool reads `{history, question, passages, prior}` requests and runs the cascade; `prior` is `14 * cosine + 1.75 * bonus` per passage, as above, and building the candidate list is the caller's. It needs ONNX Runtime 1.24 or newer:
+
+```sh
+hf download rohan21s/hintweave --revision v0.4.0 --include "reranker/*" --local-dir hintweave-model
+ORT_DYLIB_PATH=/path/to/libonnxruntime.dylib cargo run --release --locked --features pipeline \
+  --manifest-path tools/encode/Cargo.toml -- rerank hintweave-model/reranker requests.json 5 hintweave-model/reranker/prescreen
 ```
 
 **Rust library and CLI.** No model download; the examples use original fixtures:
@@ -94,13 +121,15 @@ cargo run --locked -- enrich examples/request.json checkpoints/weighted-recency.
 
 | | |
 |---|---|
-| Release | v0.3.0, experiment V27, seed 13 |
+| Release | v0.4.0: encoder V27 (seed 13, unchanged from v0.3.0) and reranker cascade R12 |
 | Architecture | MiniLM-L6 query tower, 22.7M parameters, 384 dimensions |
 | Files | `model.safetensors` (91 MB), `onnx/fp32/model.onnx`, `onnx/int8/model.onnx` (23 MB), `tokenizer.json` |
 | Passage side | unchanged `sentence-transformers/all-MiniLM-L6-v2` vectors |
 | Input | history turns joined with `[SEP]`, then the question; up to 256 tokens, newest text kept on overflow |
 | Pooling | mean of the question and special-token states, L2-normalized |
 | Training | TopiOCQA and MultiDoc2Dial with a cross-encoder teacher over hard negatives, 4 epochs, against frozen passage vectors; the weights average two such runs at learning rates 2e-5 and 2e-4 |
+| Reranker | MiniLM-L6 cross-encoder (R11, 22.7M parameters), trained on TopiOCQA with same-article neighbours among the negatives; `reranker/model.onnx`, fp32, 91 MB |
+| Pre-screen | a copy of the reranker cut after layer 3 with an exit head, trained to copy its ranking; `reranker/prescreen/chat.onnx` reads the conversation once and `model.onnx` each passage, fp32 |
 | Evaluated use | English conversational retrieval |
 
 For a reproducible deployment, pin the release tag and pick one export; the FP32 and INT8 graphs implement the same interface. [`release.json`](release.json) records every file's SHA-256, and the [model card](https://huggingface.co/rohan21s/hintweave) lists data sources and their terms.

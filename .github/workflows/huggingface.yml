@@ -1,7 +1,8 @@
 name: Publish to Hugging Face
 
 # A published release uploads its model files to the Hub and tags the same version there.
-# Attach model.safetensors, config.json, tokenizer.json, model-fp32.onnx and model-int8.onnx to the release;
+# Attach model.safetensors, config.json, tokenizer.json, model-fp32.onnx and model-int8.onnx to the release, and from
+# v0.4.0 the reranker files reranker-model.onnx, reranker-tokenizer.json and prescreen-{chat,model}.onnx, prescreen-tokenizer.json;
 # release.json in the tagged commit must name the version and every file's SHA-256.
 on:
   release:
@@ -33,6 +34,14 @@ jobs:
           mv dl/model.safetensors dl/config.json dl/tokenizer.json bundle/
           mv dl/model-fp32.onnx bundle/onnx/fp32/model.onnx
           mv dl/model-int8.onnx bundle/onnx/int8/model.onnx
+          if [ -f dl/reranker-model.onnx ]; then
+            mkdir -p bundle/reranker/prescreen
+            mv dl/reranker-model.onnx bundle/reranker/model.onnx
+            mv dl/reranker-tokenizer.json bundle/reranker/tokenizer.json
+            mv dl/prescreen-chat.onnx bundle/reranker/prescreen/chat.onnx
+            mv dl/prescreen-model.onnx bundle/reranker/prescreen/model.onnx
+            mv dl/prescreen-tokenizer.json bundle/reranker/prescreen/tokenizer.json
+          fi
           cp huggingface/README.md LICENSE release.json bundle/
 
       - name: Check the version and digests

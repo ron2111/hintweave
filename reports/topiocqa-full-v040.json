@@ -1,0 +1,51 @@
+{
+ "note": "HintWeave v0.4.0 on full TopiOCQA (2,514 official dev turns, 25.7M passages) and MTRAG (777 tasks, never trained on). Encoder: V27 (unchanged from v0.3.0). Full system: V27 candidates (cos >= top cos - 0.20 within the top 100) plus same-article passages within 5 ids of the pre-screen's fused top 10 and of the previous three turns' top 3; the R12 pre-screen (layer 3) keeps its best 24 plus V27's first 8; R11 scores those; every stage adds the prior 14 * cosine + 1.75 * bonus (bonus 1 when the passage's article is the article of the system's first pick at one of the previous three turns, at most two articles). Scores computed in fp16 on a laptop GPU; the fp32 ONNX exports match PyTorch to 1e-5. Human Hits@1 counts a passage cited by any of the dev file's annotators.",
+ "builder_revision": "8c5f415b636881567431aefe52997bfa1092964f",
+ "topiocqa": {
+  "v27": {
+   "hits1": 25.34,
+   "human_hits1": 34.17,
+   "recall10": 60.46,
+   "recall100": 82.62
+  },
+  "v0.4.0_full_system": {
+   "hits1": 49.28,
+   "hits1_vs_exact_r11_ci95": [
+    0.04,
+    0.39
+   ],
+   "human_hits1": 65.63,
+   "recall10": 83.81,
+   "recall100": 91.37
+  },
+  "exact_r11_reference": {
+   "hits1": 49.09,
+   "human_hits1": 65.51,
+   "recall10": 84.01,
+   "recall100": 91.73
+  }
+ },
+ "mtrag": {
+  "v27": {
+   "hits1": 32.05,
+   "recall10": 47.31,
+   "recall100": 77.89
+  },
+  "v0.4.0_full_system": {
+   "hits1": 38.1,
+   "recall10": 53.18,
+   "recall100": 78.92
+  }
+ },
+ "ms_per_search_131_candidates": {
+  "pytorch_laptop_gpu_fp16_batch64": 261,
+  "pytorch_laptop_gpu_fp16_batch16": 365,
+  "pytorch_laptop_cpu_5_threads": 437,
+  "rust_onnx_fp32_laptop_cpu_5_threads": 1043
+ },
+ "parameters": {
+  "v27": 22713216,
+  "prescreen_used": 17488899,
+  "r11": 22713601
+ }
+}
