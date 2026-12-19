@@ -4,11 +4,15 @@
 //! pre-screen scores every candidate and the cross-encoder only its best `KEEP` plus the first
 //! stage's first `FIRST`. The pre-screen's chat cannot see the passage in its first layers, so its
 //! export reads the chat once (`chat.onnx`) and each passage against those states (`model.onnx`).
+//! A request that gives the first stage's `hits` instead of `passages` is ranked as R11 ranks them
+//! (`run` in experiments/reranker/r12_eval.py): the hits near the best, their same-article
+//! neighbours and those of the last turns' picks, and a bonus for the articles the chat was on.
 use super::{Result, fail, initialize_ort};
 use hintweave::contextual::{Input, SEPARATOR};
 use ort::{session::Session, value::Tensor};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufReader, Write},
     path::Path,
@@ -24,16 +28,60 @@ const BATCH: usize = 16;
 /// R12's cascade: the pre-screen's best 24 plus the first stage's first 8 (reports/reranker/r12-cascade.json).
 const KEEP: usize = 24;
 const FIRST: usize = 8;
+/// R11's rules (reports/reranker/r12-cascade.json): hits within `MARGIN` cosine of the first; the
+/// neighbours of the best `OWN` and of the last `BACK` turns' first `BACK`, `WIDTH` ids either side
+/// in the same article; each stage's logit plus `COSINE * cosine + BONUS * bonus`.
+const MARGIN: f32 = 0.20;
+const OWN: usize = 10;
+const BACK: usize = 3;
+const WIDTH: i64 = 5;
+const COSINE: f32 = 14.0;
+const BONUS: f32 = 1.75;
 
 #[derive(Deserialize)]
 struct Request {
     #[serde(default)]
     history: Vec<String>,
     question: String,
+    #[serde(default)]
     passages: Vec<String>,
     /// Added to both stages' logits, one per passage; R11 uses `14 * cosine + 1.75 * bonus`.
     #[serde(default)]
     prior: Vec<f32>,
+    /// The first stage's hits, best first; given instead of `passages`.
+    #[serde(default)]
+    hits: Vec<Passage>,
+    /// Every other passage within `WIDTH` ids of a hit or of a `previous` pick, for the neighbours.
+    #[serde(default)]
+    nearby: Vec<Passage>,
+    /// The latest turns first: this tool's first passages for each (`id` and `title` suffice).
+    #[serde(default)]
+    previous: Vec<Vec<Passage>>,
+}
+
+#[derive(Deserialize)]
+struct Passage {
+    id: i64,
+    title: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    cosine: f32,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Passages(Response),
+    Hits(Ranked),
+}
+
+#[derive(Serialize)]
+struct Ranked {
+    /// Passage ids, best first: the cross-encoder's picks, the rest of the pool, then the hits left out.
+    ids: Vec<i64>,
+    /// The final logit plus the prior, beside each id; null where the cross-encoder did not read it.
+    scores: Vec<Option<f32>>,
 }
 
 #[derive(Serialize)]
@@ -260,6 +308,122 @@ pub fn cascade_order(pre: &[f32], picked: &[usize], fin: &[f32]) -> Vec<usize> {
     out
 }
 
+/// The articles the bonus favours: each of the last `BACK` turns' first pick's, at most two.
+fn hint(previous: &[Vec<Passage>]) -> Vec<&str> {
+    let mut titles = Vec::new();
+    for title in previous
+        .iter()
+        .take(BACK)
+        .filter_map(|turn| turn.first())
+        .map(|p| p.title.as_str())
+    {
+        if !titles.contains(&title) {
+            titles.push(title);
+        }
+    }
+    titles.truncate(2);
+    titles
+}
+
+/// Same-article passages within `WIDTH` ids of each seed, in seed order, skipping `have` and repeats;
+/// a passage missing from `known` is skipped.
+fn neighbours(
+    seeds: &[(i64, &str)],
+    known: &HashMap<i64, &Passage>,
+    have: &HashSet<i64>,
+) -> Vec<i64> {
+    let mut out = Vec::new();
+    for &(k, title) in seeds {
+        for n in k - WIDTH..=k + WIDTH {
+            if n != k
+                && !have.contains(&n)
+                && !out.contains(&n)
+                && known.get(&n).is_some_and(|p| p.title == title)
+            {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// R11's ranking of a request's hits; `first` is the pre-screen, or the cross-encoder itself.
+fn rank(r: &Request, fin: &mut Reranker, pre: Option<&mut Reranker>) -> Result<Ranked> {
+    let top = r.hits.first().ok_or_else(|| fail("hits is empty"))?.cosine;
+    let hint = hint(&r.previous);
+    let prior = |p: &Passage| {
+        COSINE * p.cosine
+            + if hint.contains(&p.title.as_str()) {
+                BONUS
+            } else {
+                0.0
+            }
+    };
+    let score = |model: &mut Reranker, ps: &[&Passage]| -> Result<Vec<f32>> {
+        let text = ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>();
+        let prior = ps.iter().map(|p| prior(p)).collect::<Vec<_>>();
+        Ok(with_prior(
+            model.score(&r.history, &r.question, &text)?,
+            &prior,
+        ))
+    };
+    let mut pool = r
+        .hits
+        .iter()
+        .filter(|p| p.cosine >= top - MARGIN)
+        .collect::<Vec<_>>();
+    let screened = pre.is_some();
+    let first = match pre {
+        Some(pre) => pre,
+        None => &mut *fin,
+    };
+    let mut screen = score(first, &pool)?;
+    let known = r
+        .hits
+        .iter()
+        .chain(&r.nearby)
+        .map(|p| (p.id, p))
+        .collect::<HashMap<_, _>>();
+    let have = pool.iter().map(|p| p.id).collect::<HashSet<_>>();
+    let seeds = order(&screen)
+        .into_iter()
+        .take(OWN)
+        .map(|i| pool[i])
+        .chain(
+            r.previous
+                .iter()
+                .take(BACK)
+                .flat_map(|turn| turn.iter().take(BACK)),
+        )
+        .map(|p| (p.id, p.title.as_str()))
+        .collect::<Vec<_>>();
+    let near = neighbours(&seeds, &known, &have)
+        .into_iter()
+        .map(|n| known[&n])
+        .collect::<Vec<_>>();
+    screen.extend(score(first, &near)?);
+    pool.extend(near);
+    let (ranked, scores) = if screened {
+        let picked = picks(&screen, KEEP, FIRST);
+        let fin = score(fin, &picked.iter().map(|&i| pool[i]).collect::<Vec<_>>())?;
+        let mut scores = vec![None; pool.len()];
+        for (&i, &s) in picked.iter().zip(&fin) {
+            scores[i] = Some(s);
+        }
+        (cascade_order(&screen, &picked, &fin), scores)
+    } else {
+        (order(&screen), screen.into_iter().map(Some).collect())
+    };
+    let mut ids = ranked.iter().map(|&i| pool[i].id).collect::<Vec<_>>();
+    let mut scores = ranked.iter().map(|&i| scores[i]).collect::<Vec<_>>();
+    let taken = ids.iter().copied().collect::<HashSet<_>>();
+    for p in r.hits.iter().filter(|p| !taken.contains(&p.id)) {
+        ids.push(p.id);
+        scores.push(None);
+    }
+    Ok(Ranked { ids, scores })
+}
+
 fn with_prior(mut scores: Vec<f32>, prior: &[f32]) -> Vec<f32> {
     for (s, p) in scores.iter_mut().zip(prior) {
         *s += p;
@@ -273,6 +437,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "usage: hintweave-encode rerank MODEL_DIR REQUESTS [THREADS=2] [PRE_DIR]\n\
              MODEL_DIR holds a cross-encoder's model.onnx (logits out) and tokenizer.json.\n\
              REQUESTS is a JSON array of {\"history\": [oldest text, ...], \"question\": text, \"passages\": [text, ...], \"prior\": [number, ...]}; prior is optional and added to each stage's logit.\n\
+             Or, for R11's full ranking, give \"hits\": [{\"id\", \"title\", \"text\", \"cosine\"}, ...] (the first stage's, best first), \"nearby\": the same for every other passage within 5 ids of a hit or of a previous pick, and \"previous\": [[{\"id\", \"title\"}, ...], ...] (this tool's first 3 ids at each earlier turn, latest first); the reply is {ids, scores}.\n\
              PRE_DIR, if given, holds an R12 pre-screen export: MODEL_DIR then scores only its best 24 passages plus the first 8.\n\
              Writes a JSON array with one {scores, order} per request to stdout; order lists passage indices, best first; a score is null where MODEL_DIR did not read the passage.\n\
              Environment: ORT_DYLIB_PATH=/absolute/path/libonnxruntime.so.1.24.4",
@@ -292,6 +457,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut responses = Vec::with_capacity(requests.len());
     for (index, request) in requests.iter().enumerate() {
         let r = request;
+        if !r.hits.is_empty() {
+            let ranked = rank(r, &mut reranker, pre.as_mut())
+                .map_err(|e| fail(format!("request {index}: {e}")))?;
+            responses.push(Reply::Hits(ranked));
+            continue;
+        }
         let response = (|| {
             if !r.prior.is_empty() && r.prior.len() != r.passages.len() {
                 return Err(fail("prior must have one value per passage"));
@@ -327,7 +498,7 @@ pub fn run(args: &[String]) -> Result<()> {
             })
         })()
         .map_err(|e| fail(format!("request {index}: {e}")))?;
-        responses.push(response);
+        responses.push(Reply::Passages(response));
     }
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, &responses)?;
@@ -359,6 +530,49 @@ mod tests {
         assert_eq!(
             cascade_order(&pre, &picked, &[1.0, 3.0, 2.0]),
             [3, 0, 1, 4, 2]
+        );
+    }
+
+    fn passage(id: i64, title: &str) -> Passage {
+        Passage {
+            id,
+            title: title.into(),
+            text: String::new(),
+            cosine: 0.0,
+        }
+    }
+
+    #[test]
+    fn hint_takes_the_last_turns_first_articles_at_most_two() {
+        let turns = |titles: &[&str]| {
+            titles
+                .iter()
+                .map(|t| vec![passage(1, t)])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hint(&turns(&["a", "a", "b", "c"])), ["a", "b"]);
+        assert_eq!(hint(&turns(&["a", "b", "c"])), ["a", "b"]);
+        assert!(hint(&[]).is_empty());
+    }
+
+    #[test]
+    fn neighbours_stay_in_the_article_and_within_reach() {
+        let all = [
+            passage(10, "a"),
+            passage(12, "a"),
+            passage(15, "a"),
+            passage(16, "a"),
+            passage(11, "b"),
+            passage(30, "a"),
+        ];
+        let known = all.iter().map(|p| (p.id, p)).collect::<HashMap<_, _>>();
+        let have = HashSet::from([10]);
+        // 12 and 15 are within 5 ids of 10 in article a; 16 is 6 away; 11 is another article; 30 is far.
+        assert_eq!(neighbours(&[(10, "a")], &known, &have), [12, 15]);
+        // A second seed adds only what is new, and a seed's own id is never its neighbour.
+        assert_eq!(
+            neighbours(&[(10, "a"), (15, "a")], &known, &have),
+            [12, 15, 16]
         );
     }
 

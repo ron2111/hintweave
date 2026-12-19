@@ -102,7 +102,16 @@ hf download rohan21s/hintweave --revision v0.4.0 --local-dir hintweave-model
 python examples/query.py hintweave-model "How do I clear it?" --history "The printer has a paper jam."
 ```
 
-**Rerank with the full system.** The Rust tool reads `{history, question, passages, prior}` requests and runs the cascade; `prior` is `14 * cosine + 1.75 * bonus` per passage, as above, and building the candidate list is the caller's. It needs ONNX Runtime 1.24 or newer:
+**Rerank with the full system.** Give the Rust tool your search's hits and it ranks them as the benchmark did: margin, same-article neighbours, article bonus and the cascade. Each request is
+
+```json
+{"history": ["earlier turn", "..."], "question": "the new question",
+ "hits": [{"id": 1234, "title": "Article", "text": "Article [SEP] passage text", "cosine": 0.71}],
+ "nearby": [{"id": 1230, "title": "Article", "text": "...", "cosine": 0.52}],
+ "previous": [[{"id": 987, "title": "Earlier article"}]]}
+```
+
+`hits` are the encoder's top 100, best first; `nearby` holds every other passage within 5 ids of a hit or of a previous pick, with its cosine to the same query vector; `previous` holds the tool's first 3 ids at each earlier turn, latest first. The reply is `{ids, scores}`, best first. A request with `passages` and `prior` instead runs the cascade over those passages only. It needs ONNX Runtime 1.24 or newer:
 
 ```sh
 hf download rohan21s/hintweave --revision v0.4.0 --include "reranker/*" --local-dir hintweave-model
